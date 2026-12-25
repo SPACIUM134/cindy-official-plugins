@@ -308,7 +308,7 @@
   // A persistent result stays above an opened viewer on every boot surface.
   // Text nodes keep backend diagnostics inert; only explicit dismissal hides it.
   function showMemoryNotice(result, lang, requested, name = '', doc = globalThis.document) {
-    const text = memoryNotice(result, lang, requested);
+    const text = result?.bootDiagnostics?.notice || memoryNotice(result, lang, requested);
     if (!text) return;
     let notices = doc.getElementById('memory-results');
     if (!notices) {
@@ -457,7 +457,8 @@
       .map((d) => ({
         udid: d.udid, name: d.name, current: d.udid === currentUdid, family: family(d),
         tone: d.state === 'Booted' ? 'on' : d.state === 'Shutdown' ? 'off' : 'busy',
-        meta: [d.kind==='physical'?(lang==='zh-CN'?'真机':'Physical'):null,runtimeLabel(d.runtime), d.state === 'Booted' ? t.runningMeta : d.state === 'Shutdown' ? t.offMeta : d.state==='Disconnected'?(lang==='zh-CN'?'未连接':'Disconnected'):t.busyMeta].filter(Boolean).join(' · '),
+        meta: [d.kind==='physical'?(lang==='zh-CN'?'真机':'Physical'):null,runtimeLabel(d.runtime), d.state === 'Booted' ? t.runningMeta : d.state === 'Shutdown' ? t.offMeta : d.state==='Disconnected'?(lang==='zh-CN'?'未连接':'Disconnected'):t.busyMeta,
+          d.platform==='android' && d.state==='Booted' && d.rendererMode && d.rendererMode!=='unknown' ? d.rendererMode : null].filter(Boolean).join(' · '),
         available: d.isAvailable !== false,
       }))
       .sort((a, b) => (b.current - a.current) || ((b.tone === 'on') - (a.tone === 'on')) || a.name.localeCompare(b.name));

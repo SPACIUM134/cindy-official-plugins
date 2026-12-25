@@ -16,7 +16,7 @@ h3 { margin: 0; font-size: 16px; font-weight: 500; }
 .text { min-width: 0; }
 .label { font-weight: 500; font-size: 13px; }
 .hint { color: var(--c-text-2); font-size: 12px; margin-top: 2px; }
-.section-head { display: flex; align-items: center; gap: 8px; margin: 24px 0 10px; }
+.section-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 24px 0 10px; }
 .section-head .grow { flex: 1; }
 button { font: inherit; color: inherit; background: none; border: 0; padding: 0; margin: 0; cursor: pointer; }
 button:disabled { opacity: .6; cursor: default; }
@@ -40,7 +40,7 @@ input[role=switch]:disabled { opacity: .6; cursor: default; }
 .device .glyph { color: var(--c-text-3); flex: 0 0 auto; }
 .device .text { flex: 1; }
 .device .name { font-weight: 500; overflow-wrap: anywhere; }
-.device .meta { display: flex; align-items: center; gap: 6px; color: var(--c-text-2); font-size: 12px; margin-top: 1px; }
+.device .meta { display: flex; align-items: center; flex-wrap: nowrap; overflow-wrap: anywhere; gap: 6px; color: var(--c-text-2); font-size: 12px; margin-top: 1px; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--c-text-3); flex: 0 0 8px; }
 .dot[data-tone="on"] { background: var(--c-ok); }
 .dot[data-tone="busy"] { animation: breathe 1.2s ease-in-out infinite; }
@@ -60,7 +60,13 @@ input[role=switch]:disabled { opacity: .6; cursor: default; }
 .more { margin-top: 20px; font-size: 12px; color: var(--c-text-2); }
 .more summary { cursor: pointer; color: var(--c-text-2); }
 .more p { margin: 8px 0 0; line-height: 1.6; }
-@media (max-width: 420px) { body { padding: 12px; } .device { flex-wrap: wrap; } .device .actions { width: 100%; justify-content: flex-start; padding-left: 36px; } }
+@media (max-width: 420px) {
+  body { padding: 12px; }
+  .rows .row:has(select) { flex-direction: column; align-items: stretch; gap: 8px; }
+  .section-head .btn { padding-inline: 8px; }
+  .device { flex-wrap: wrap; }
+  .device .actions { width: 100%; justify-content: flex-start; padding-left: 36px; }
+}
 @media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }
 
 .memory-choice { width: 100%; min-width: 0; margin: 12px 0; text-align: start; }

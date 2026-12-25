@@ -96,7 +96,7 @@
     // A service answers but no longer accepts this page's capability.
     if (r.status === 403) throw Object.assign(Error('VIEWER_EXPIRED'), { code: 'VIEWER_EXPIRED' });
     const p = await r.json();
-    if (!r.ok || p.ok === false) throw Object.assign(Error(p.errorCode || 'CONTROL_FAILED'), { code: p.errorCode });
+    if (!r.ok || p.ok === false) throw Object.assign(Error(p.errorCode || 'CONTROL_FAILED'), { code: p.errorCode, bootError:p.bootDiagnostics && p.message });
     return p;
   }
 
@@ -597,7 +597,7 @@
       const result = await api('boot', requested ? {memoryMode:requested} : {});
       M.showMemoryNotice(result, lang, requested, state.status?.device?.name);
       state.generation = null;
-    } catch (error) { toast(error.code === 'RUNTIME_DISABLED' ? t.pausedTitle : t.actionFailed, 'error'); }
+    } catch (error) { toast(error.bootError || (error.code === 'RUNTIME_DISABLED' ? t.pausedTitle : t.actionFailed), 'error'); }
     await check();
   }
   function confirmShutdown() {
@@ -628,8 +628,10 @@
     const change=async()=>{
       if(target!==udid||!live())return;
       state.audioBusy=true;if(restart){state.stopping=true;blank();}render();
-      try{await api('audio',{audioEnabled:enabled,restart});}
-      catch{toast(lang==='zh-CN'?'声音切换未确认，请查看设备状态后重试。':'Sound change unconfirmed. Check the device before retrying.','error');}
+      try{
+        const result=await api('audio',{audioEnabled:enabled,restart});
+        if(result.bootDiagnostics)M.showMemoryNotice(result,lang,undefined,state.status?.device?.name);
+      }catch(error){toast(error.bootError||(lang==='zh-CN'?'声音切换未确认，请查看设备状态后重试。':'Sound change unconfirmed. Check the device before retrying.'),'error');}
       finally{state.audioBusy=false;state.stopping=false;await check();}
     };
     if(!restart){change();return;}

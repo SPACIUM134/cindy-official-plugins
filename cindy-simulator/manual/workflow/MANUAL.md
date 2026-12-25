@@ -33,6 +33,10 @@ Agent 的坐标点击、完整手势、Home 和截图与画面页共用实时连
 交互继续使用 iPhone 点击/拖动、Option 双指缩放旋转、Option+Shift 平移、滚轮与原生触控板入口及触点提示。文字输入等待手机键盘就绪，合并相邻尚未发送的文字；外接键盘兼容性未验证。旋转和折叠跟随实体手机，不显示模拟旋转、摇一摇或关机操作。截图默认 1 像素对应 1 视图点。App 安装只支持已签名 iphoneos .app，info.matchesLocal 为 null，不证明与本地构建逐文件一致。
 
 真机不参与闲置/批量关机、抹除、删除及内存模式。关闭插件保留手机、业务 App 和已安装的测试组件。暂不支持安卓真机、IPA、模拟定位/权限/网络、录制联系表、OCR 回退或硬件按键长按。
+## 安卓启动结果
+
+`device action=boot` 的 `bootDiagnostics.attempts` 按顺序列出本次启动请求的 `requestedMode`。复用运行中的设备时没有新的尝试。若 `retried=true`，向用户简短说明一次首轮事件、重试方式和就绪状态，可直接使用 `notice`。以 `rendererMode` 为日志观测值，`unknown` 表示未确认。不要根据 `auto`、进程退出或重试推断软件渲染或显卡故障。超时先查 `devices`，不要自动重启。
+
 ## 模拟器电脑声音
 
 冷启动默认静音。用户可用画面工具栏的喇叭按钮开启该设备的电脑声音；不改变电脑音量、不启用麦克风。`device action=audio udid=…` 只查询，返回 `enabled`；添加 `audioEnabled=true|false` 切换。Apple 即时生效；安卓返回 `restartRequired=true`，切换会退出 App，只有用户接受后才传 `restart=true`。下一次普通冷启动仍静音；需要有声启动须明确 `device action=boot audioEnabled=true`。切换失败先查设备状态，不盲目重复重启。`enabled=null` 表示未确认，不代表静音。

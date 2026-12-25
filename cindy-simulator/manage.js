@@ -145,7 +145,7 @@ function message(text, error = false) {
   $('message').textContent = text || ''; $('message').classList.toggle('error', !!error);
   clearTimeout(messageTimer); if (text && !error && !batch) messageTimer = setTimeout(() => message(''), 4000);
 }
-function errorText(r) { return ({ BUSY: T.busy, TIMEOUT: T.timeout, PLUGIN_OFF: T.pluginOff, RUNTIME_DISABLED: T.pausedTitle, TASK_NOT_BOUND:T.noTask, HOST_UPDATE_REQUIRED:T.hostUpdate })[r?.errorCode || r?.code] || T.failed; }
+function errorText(r) { if (r?.bootDiagnostics && r.message) return r.message; return ({ BUSY: T.busy, TIMEOUT: T.timeout, PLUGIN_OFF: T.pluginOff, RUNTIME_DISABLED: T.pausedTitle, TASK_NOT_BOUND:T.noTask, HOST_UPDATE_REQUIRED:T.hostUpdate })[r?.errorCode || r?.code] || T.failed; }
 function select(udid) { selected = udid; try { localStorage.setItem(SELECTED, udid || ''); } catch {} render(); }
 
 // ---- menus ----
@@ -225,6 +225,8 @@ function confirmThen(d, kind) {
 // ---- list ----
 function row(d) {
   const isSelected = checked.has(d.udid), working = busy[d.udid];
+  const mode = d.rendererMode && d.rendererMode !== 'unknown' ? d.rendererMode : '';
+  const rendering = d.renderer === 'software' ? [T.software, mode].filter(Boolean).join(' · ') : mode;
   const name = renaming === d.udid
     ? h('form', { class: 'rename', onsubmit: (e) => { e.preventDefault(); const v = e.target.elements.n.value.trim(); if (v && v !== d.name) act('rename', d, null, { name: v }); renaming = null; render(); } }, [
       h('input', { name: 'n', value: d.name, maxlength: '64', 'aria-label': T.rename, onkeydown: (e) => { if (e.key === 'Escape') { e.stopPropagation(); renaming = null; render(); } }, onblur: (e) => { if (renaming === d.udid && e.target.isConnected) e.target.form.requestSubmit(); } })])
@@ -240,11 +242,11 @@ function row(d) {
     h('span', { class: 'tile', 'data-on': String(d.state === 'Booted'), title: working || usage(d), 'aria-label': working || usage(d), html: glyphFor(d) }),
     h('span', { class: 'row-text' }, [h('span', { class: 'row-heading' }, [name,
       h('button', { class: 'icon-btn row-more', type: 'button',disabled:!!batch, title: T.more, 'aria-label': T.more, html: GLYPH.more, onclick: (e) => { e.stopPropagation(); selectionMenu(d,e.currentTarget); } }),
-    ]), h('span', { class: d.platform==='android'?'row-sub row-android':'row-sub', title:[modelName(d),osVersion(d),working || usage(d),d.renderer === 'software' ? T.software : null].filter(Boolean).join(' · ') }, [
+    ]), h('span', { class: d.platform==='android'?'row-sub row-android':'row-sub', title:[modelName(d),osVersion(d),working || usage(d),rendering].filter(Boolean).join(' · ') }, [
       h('span', { class:'row-model', text:working || modelName(d) }),
       h('span', { text:osVersion(d) }),
       d.kind==='physical'?h('span',{text:lang==='zh-CN'?'真机':'Physical'}):null,
-      d.renderer === 'software' ? h('span', { text:T.software }) : null,
+      rendering ? h('span', { text:rendering, title:rendering }) : null,
     ]), resourceView?.label(d)]),
   ]);
   return node;

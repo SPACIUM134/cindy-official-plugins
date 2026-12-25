@@ -102,7 +102,7 @@ function createViewer({devices,agent,root}){
         let result;
         switch(p.action){
           case 'status':{lastSeen=Date.now();const s=await controls.status(),device=s.devices.find(d=>d.udid===p.udid);result={...s,device,audio:await require('../audio.cjs').playbackStatus(controls,device),viewerPlatform:'android',ready:device?.state==='Booted',generation:1};break;}
-          case 'audio':result=await controls.request('audio',{udid:p.udid,audioEnabled:p.audioEnabled,restart:p.restart});break;
+          case 'audio':result=await controls.request('audio',{udid:p.udid,audioEnabled:p.audioEnabled,restart:p.restart,_locale:p.locale});break;
           case 'activity':await controls.assertEnabled();controls.touch();result={ok:true};break;
           case 'install_status':result=await controls.request('app_install_status',{udid:p.udid,job:p.job,wait:0});break;
           case 'open':result=await controls.request('open_viewer',{udid:p.udid,_locale:p.locale});break;
@@ -111,7 +111,7 @@ function createViewer({devices,agent,root}){
           case 'create':{const created=await controls.request('create_device',{name:p.name,deviceType:p.deviceType,runtime:p.runtime});result={ok:created.ok!==false,created};break;}
           case 'rename':await controls.request('rename_device',{udid:p.targetUdid,name:p.name});result={devices:(await controls.status()).devices};break;
           case 'switch':result={job:await controls.request('viewer_switch',{udid:p.udid,targetUdid:p.targetUdid,_locale:p.locale,task:p.task})};if(result.job.activeUdid)opened.add(result.job.activeUdid);break;
-          case 'boot':result=await controls.request('settings_boot',{udid:p.udid,memoryMode:p.memoryMode});break;
+          case 'boot':result=await controls.request('settings_boot',{udid:p.udid,memoryMode:p.memoryMode,_locale:p.locale});break;
           case 'shutdown':result=await controls.request('settings_shutdown',{udid:p.udid});break;
           case 'release':result=await controls.request('press',{udid:p.udid,button:'release-input'});break;
           case 'restart':await controls.assertEnabled();result={ready:true,generation:Date.now()};break;
@@ -121,7 +121,7 @@ function createViewer({devices,agent,root}){
           default:return reply(400,{error:'Unknown action'});
         }
         return reply(200,{ok:true,...result});
-      }catch(e){if(!res.headersSent)reply(409,{ok:false,errorCode:e.code||'ANDROID_VIEWER_FAILED',message:e.message,execution:e.execution||'unknown'});else res.end();}
+      }catch(e){if(!res.headersSent)reply(409,{ok:false,errorCode:e.code||'ANDROID_VIEWER_FAILED',message:e.message,execution:e.execution||'unknown',...(e.bootDiagnostics?{bootDiagnostics:e.bootDiagnostics}:{})});else res.end();}
     });
     server.requestTimeout=15000;server.headersTimeout=10000;
     await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(0,'127.0.0.1',resolve);});base='http://127.0.0.1:'+server.address().port;

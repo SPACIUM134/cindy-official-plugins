@@ -7,9 +7,9 @@ const text = {
     moreTitle:'What the live view can do',moreViewer:'Both platforms share touch, keyboard, rotation, shake and screenshots. Android adds Back. iOS advanced tools also offer location, motion, remote notification injection (may trigger app behavior), network, camera and recording; map search contacts OpenStreetMap. Use tools for Android state and logs. Copy/paste replaces the clipboard. Switching only selects a device. Devices and Apps keep running; nothing starts or transfers automatically. Start a stopped device explicitly.',
     moreStop:'Stop devices here before disabling the plugin. Closing the live view does not stop a device.',
     checking:'Checking devices…',paused:'Starting simulators is disabled. AI cannot start a device.',running:(n)=>`${n} running`,stopped:'All devices are off.',working:'Working…',saved:'Saved.',failed:'Could not confirm. Refresh to see the actual state.',busy:'Another operation is running. Try again in a moment.',disabled:'Simulators are off. Turn them on above first.',timeout:'No response from the simulator service. Reopen this page.',partial:'Shutdown is not fully confirmed. Refresh the device status before continuing.',settingsUnreadable:'Settings cannot be read. Starting is blocked; stopping still works. Restore the settings file and refresh.',readFailed:'Could not read device status.',shutdownDone:'Device stopped.',previewNeedsSession:'Open a conversation first, then open the live view from there. Stopping still works here.',previewFailed:'The live view did not open. Refresh and try again.',
-    gpu:'Android graphics',gpuHint:'Auto prefers the computer GPU and falls back to software. Host forces the computer GPU; software always renders on the CPU and is slower.',gpuAuto:'Auto (recommended)',gpuHost:'Computer GPU',gpuSoftware:'Software (CPU)'},
+    gpu:'Android graphics',gpuHint:'Auto usually tries the computer GPU (host) first. If host stops during startup, the emulator can retry once. The startup log shows which renderer was selected.',gpuAuto:'Auto (recommended)',gpuHost:'Computer GPU',gpuSoftware:'Software (CPU)'},
   'zh-CN':{allow:'允许运行模拟器',allowHint:'关闭后会关掉所有设备，AI 也不能再启动。',idle:'闲置后自动关闭',idleHint:'画面开着、或有工具和脚本在操作时不会关闭。关闭时 App 退出，数据保留。',m15:'15 分钟后',m30:'30 分钟后',m60:'1 小时后',manual:'仅手动',
-    gpu:'安卓图形渲染',gpuHint:'自动会优先使用电脑 GPU，失败时回退软件渲染。也可以强制使用电脑 GPU，或始终用 CPU 软件渲染（较慢）。',gpuAuto:'自动（推荐）',gpuHost:'电脑 GPU',gpuSoftware:'软件（CPU）',
+    gpu:'安卓图形渲染',gpuHint:'自动通常先尝试电脑 GPU（host）。若 host 启动中断，模拟器最多重试一次。实际渲染器以启动日志为准。',gpuAuto:'自动（推荐）',gpuHost:'电脑 GPU',gpuSoftware:'软件（CPU）',
     devices:'设备',add:'添加设备',stopAll:'全部关闭',refresh:'刷新',boot:'启动',shutdown:'关闭',viewer:'打开画面',booted:'运行中',off:'已关闭',busyState:'处理中…',
     emptyTitle:'还没有模拟器',emptyBody:'创建一台，就能在这里运行和测试 iOS 和安卓 App。',createFirst:'创建设备',creating:'正在创建…',created:'已创建。需要时再启动它。',
     orCustom:'想要别的机型？直接让 Cindy 创建。',needXcode:'需要先安装完整的 Xcode 和一个 iOS 运行时，才能创建设备。',
@@ -42,7 +42,7 @@ channel.onmessage=({data:m})=>{
   if(m.type==='ready'){if(!p.send)return;clearInterval(p.retry);const send=p.send;p.send=null;send();return;}
   if(m.type!=='response')return;pending.delete(m.id);clearTimeout(p.timer);clearInterval(p.retry);p.resolve(m.result);
 };
-function errorText(r){return ({BUSY:T.busy,RUNTIME_DISABLED:T.disabled,STOP_INCOMPLETE:T.partial,PREVIEW_FAILED:T.previewFailed,PREVIEW_NEEDS_SESSION:T.previewNeedsSession})[r?.errorCode]||T.failed;}
+function errorText(r){if(r?.bootDiagnostics&&r.message)return r.message;return ({BUSY:T.busy,RUNTIME_DISABLED:T.disabled,STOP_INCOMPLETE:T.partial,PREVIEW_FAILED:T.previewFailed,PREVIEW_NEEDS_SESSION:T.previewNeedsSession})[r?.errorCode]||T.failed;}
 function h(tag,attrs={},children=[]){const n=document.createElement(tag);for(const [k,v] of Object.entries(attrs)){if(v==null||v===false)continue;if(k==='class')n.className=v;else if(k==='text')n.textContent=v;else if(k==='html')n.innerHTML=v;else if(k.startsWith('on'))n.addEventListener(k.slice(2),v);else n.setAttribute(k,v===true?'':v);}for(const c of [].concat(children))if(c)n.append(c);return n;}
 function render(){
   if(!state)return;
@@ -78,7 +78,7 @@ async function refresh(){
 async function perform(action,params={}){
   if(busy)return;busy=true;render();message(T.working);
   if(action==='boot')params={...params,...globalThis.CindySimPages.memoryArgs(state?.devices?.find(d=>d.udid===params.udid))};
-  try{const result=await rpc(action,params);if(result.settings&&result.devices)state=result;if(result.settings&&!result.devices)state={...state,settings:result.settings};if(!result.ok)throw Error(errorText(result));if(action==='boot')M.showMemoryNotice(result,document.documentElement.lang,params.memoryMode,state?.devices?.find(d=>d.udid===params.udid)?.name);message(action==='shutdown'||action==='stopAll'?T.shutdownDone:action==='create'?T.created:T.saved);}
+  try{const result=await rpc(action,params);if(result.settings&&result.devices)state=result;if(result.settings&&!result.devices)state={...state,settings:result.settings};if(!result.ok)throw Error(errorText(result));if(action==='boot')M.showMemoryNotice(result,document.documentElement.lang,params.memoryMode,state?.devices?.find(d=>d.udid===params.udid)?.name);message(action==='shutdown'||action==='stopAll'?T.shutdownDone:action==='create'?T.created:action==='boot'?T.booted:T.saved);}
   catch(e){message(e.message,true);}
   finally{busy=false;await refresh();render();}
 }

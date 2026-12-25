@@ -579,6 +579,24 @@ test('live memory mode follows Agent changes; choices preserve the frame until t
  mode='unknown';await f.poll();assert.match(badge.textContent,/待确认/);
 });
 
+test('Android boot notice survives polling and stays dismissed without a second launch',async()=>{
+ let state='Shutdown';
+ const notice='已用 auto 重试一次。设备已就绪，日志显示渲染器为 swiftshader_indirect。';
+ const f=await boot({respond:({action})=>{
+  if(action==='boot'){state='Booted';return {ok:true,bootDiagnostics:{retried:true,notice}};}
+  return status({device:{udid,name:'Pixel',state,platform:'android',runtime:'android:36'}});
+ }});
+ await f.dom.byId.overlay.querySelector('.cta').listeners.click[0]();
+ const notices=f.dom.document.getElementById('memory-results');
+ await f.poll();
+ assert.equal(notices.children.length,1);
+ assert.ok(f.dom.text(notices).includes(notice));
+ await notices.querySelector('button').listeners.click[0]();
+ await f.poll();
+ assert.equal(notices.children.length,0);
+ assert.equal(f.calls.filter(c=>c.action==='boot').length,1);
+});
+
 test('boot warnings remain visible over the live viewer through polling until explicitly dismissed',async()=>{
  for(const memoryMode of [
   {mode:'standard',verified:false,warning:'verification timed out'},

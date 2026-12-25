@@ -141,6 +141,7 @@ function pushSides() {
   } catch {}
 }
 function errorText(r) {
+  if (!far() && r?.bootDiagnostics && r.message) return r.message;
   const code = r?.errorCode || r?.code;
   const known = ({ BUSY: T.busy, RUNTIME_DISABLED: T.pausedTitle, TIMEOUT: T.timeout, PLUGIN_OFF: T.pluginOff,
     HOST_UPDATE_REQUIRED: T.remoteHostUpdate, REMOTE_PLUGIN_UPDATE_REQUIRED: T.remotePluginUpdate })[code];
