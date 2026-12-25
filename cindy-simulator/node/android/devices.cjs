@@ -69,14 +69,17 @@ function bootFailure(error,stage,attempts,locale){
   const steps=zh?{config:'读写配置',sdk:'检查 SDK',adb:'准备 ADB',port:'分配端口',log:'打开日志',spawn:'创建进程',close_log:'关闭日志',
     discovery:'查找设备',waiting_for_android:'等待系统就绪',adb_status:'查询系统状态'}:{};
   const step=steps[stage]||stage.replaceAll('_',' ');
-  const detail=stage==='process'?eventLabel(last,zh):step;
+  const stopped=last?.requestedMode==='host'&&last.log;
+  const lateExit=code==='ANDROID_BOOT_TIMEOUT'&&!stopped&&(last?.exitCode!==undefined||last?.processError);
+  const detail=stage==='process'?eventLabel(last,zh):lateExit?[step,eventLabel(last,zh)].join(zh?'，':', '):step;
   const cause=code==='ANDROID_BOOT_TIMEOUT'?(zh?'安卓启动超时':'Android startup timed out')
     :(zh?'安卓启动未完成':'Android startup did not complete');
   const status=zh?`${cause}（${detail}）。请先刷新设备列表。`:`${cause} (${detail}). Refresh the device list before retrying.`;
   // 启动重试进程之前也可能出错，不能把第一轮的退出码归给配置或日志步骤。
-  const stopped=last?.requestedMode==='host'&&last.log;
+  const single=last&&!diagnostics.retried&&(zh?`请求以 ${last.requestedMode} 启动，未重试。`:
+    `Requested ${last.requestedMode} mode. No retry started.`);
   const prefix=stopped?(zh?`首次 host 启动中断（${eventLabel(last,zh)}），未启动重试进程。`:
-    `The first host attempt stopped (${eventLabel(last,zh)}). No retry process started.`):diagnostics.notice;
+    `The first host attempt stopped (${eventLabel(last,zh)}). No retry process started.`):diagnostics.notice||single;
   const message=[prefix,status].filter(Boolean).join(zh?'':' ');
   return Object.assign(fail(code,message,attempts.length||error.execution==='unknown'?'unknown':'not_executed'),{bootDiagnostics:diagnostics});
 }
@@ -265,6 +268,10 @@ function createDevices({root,sdk,run,children,spawn:launchProcess=spawn,gpuMode:
         }
         await sleep(500);
       }
+      // An exit during the last sleep is still evidence. Do not start another
+      // process or extend the readiness window just to collect it.
+      const last=attempts.at(-1);
+      if(last&&!last.log&&!processes.has(d.udid)&&Date.now()<deadline)last.log=await readBootLog(d);
       throw fail('ANDROID_BOOT_TIMEOUT','Android readiness could not be confirmed.','unknown');
     }catch(error){
       if(['INVALID_DEVICE','DEVICE_METADATA_INVALID','DEVICE_NOT_OWNED','AUDIO_RESTART_REQUIRED','ANDROID_HOST_UNSUPPORTED','ANDROID_SETUP_REQUIRED'].includes(error.code))throw error;

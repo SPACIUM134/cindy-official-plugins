@@ -9,7 +9,7 @@ const M=require('../../cindy-simulator/node/control-model.js');
 const udid='00000000-0000-4000-8000-000000000001';
 
 // 只模拟平台边界。退出事件、端点出现和每次截断都由同一个虚拟时钟排序。
-function fixture({mode='auto',online=false,steps=[],failAt,booted=true}={}) {
+function fixture({mode='auto',online=false,steps=[],failAt,booted=true,onTick}={}) {
   const avdName='cindy_'+udid.replaceAll('-',''),directory='/fixture/avd/'+avdName+'.avd';
   const meta={udid,avdName,directory,deviceType:'android:phone'};
   const children=new Set(),modes=[],events=[],clock=[];
@@ -45,7 +45,7 @@ function fixture({mode='auto',online=false,steps=[],failAt,booted=true}={}) {
   const mod={exports:{}};
   vm.runInNewContext(source,{module:mod,Buffer,require:k=>modules[k],Date:{now:()=>now},
     process:{env:{},kill(pid,sig){assert.equal(pid,42);assert.equal(sig,0);}},
-    setTimeout(cb,ms){clock.push(()=>{now+=ms;cb();});}});
+    setTimeout(cb,ms){clock.push(()=>{now+=ms;onTick?.(now,children);cb();});}});
   const api=mod.exports.createDevices({root:'/fixture',children,gpuMode:mode,
     sdk:{inspect:async()=>({ready:true,emulator:'/sdk/bin/emu',adb:'adb',images:[]})},
     run:async(_,args)=>{
@@ -214,4 +214,54 @@ test('Android retains first evidence if the retry never starts or the budget exp
   const f=fixture();
   await assert.rejects(f.boot(),e=>e.code==='ANDROID_BOOT_TIMEOUT'&&!e.bootDiagnostics.retried);
   assert.deepEqual(f.modes,['host']);
+});
+
+test('Android boot failure returns the safe attempts through the Agent tool bridge',async()=>{
+  const bridge=require('node:fs').readFileSync(require.resolve('../../cindy-simulator/main.js'),'utf8');
+  for(const mode of ['auto','software']){
+    const f=fixture({mode,steps:[{event:exit(17),log:selected('host')+'PANIC: /home/MASK_A'},{event:exit(9)}]});
+    let receive,reply;
+    const cindy={
+      onHostMessage(fn){receive=fn;},async send(msg){reply=msg;},
+      async request(){return {context:{locale:'zh-CN'}};},
+      node:{async request({method,params}){
+        if(method==='device_hold')return {ok:true,result:{running:false}};
+        assert.equal(method,'device');
+        try{await f.boot(params);}catch(e){
+          return {ok:true,result:{ok:false,errorCode:e.code,message:e.message,execution:e.execution,
+            bootDiagnostics:e.bootDiagnostics,busy:{sensitive:'MASK_B'},_modelImages:['MASK_C']}};
+        }
+        assert.fail('expected boot failure');
+      }},
+    };
+    vm.runInNewContext(bridge,{cindy});
+    await receive({type:'tool-call',tool:'device',callId:'boot',args:{action:'boot',udid}});
+    assert.equal(reply.ok,false);
+    assert.equal(reply.errorCode,'ANDROID_BOOT_FAILED');
+    assert.equal(reply.result?.bootDiagnostics?.attempts[0].log.severity,'PANIC');
+    assert.equal(reply.result.bootDiagnostics.retried,mode==='auto');
+    assert.equal(reply.result.bootDiagnostics.attempts[0].requestedMode,mode==='software'?'software':'host');
+    if(mode==='software')assert.match(reply.message,/software.*未重试.*17/);
+    assert.doesNotMatch(JSON.stringify(reply),/MASK_|\/home|grpc\.token|_modelImages/);
+  }
+});
+
+test('Android boot keeps the exit from the final sleep without another launch or a longer deadline',async()=>{
+  for(const [mode,retried] of [['auto',false],['auto',true],['software',false]]){
+    const last={log:'FATAL: /home/MASK_A'};
+    const steps=retried?[{event:exit(17),log:'ERROR: MASK_B'},last]:[last];
+    const f=fixture({mode,steps,onTick(now,children){
+      if(now===3000)for(const child of children)child.emit('exit',retried?9:17,null);
+    }});
+    await assert.rejects(f.boot(),e=>{
+      assert.equal(e.code,'ANDROID_BOOT_TIMEOUT');
+      assert.equal(e.bootDiagnostics.retried,retried);
+      assert.match(e.message,retried?/17.*auto.*9/:/17/);
+      assert.equal(e.bootDiagnostics.attempts.at(-1).log?.severity,'FATAL');
+      assert.doesNotMatch(e.message+JSON.stringify(e.bootDiagnostics),/MASK_|GPU|已就绪/);
+      return true;
+    });
+    assert.equal(f.now(),3000);
+    assert.deepEqual(f.modes,retried?['host','auto']:[mode==='auto'?'host':mode]);
+  }
 });

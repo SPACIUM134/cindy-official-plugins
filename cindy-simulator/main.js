@@ -110,7 +110,11 @@ cindy.onHostMessage(async function (msg) {
     // Images go next to `result` (hosts without the field ignore them; the path stays in `result`).
     const images = Array.isArray(result._modelImages) ? result._modelImages : null;
     delete result._modelImages;
-    await cindy.send(result.ok ? {type:'tool-result',callId:msg.callId,ok:true,result:result,...(images ? {images} : {})} : {type:'tool-result',callId:msg.callId,ok:false,errorCode:result.errorCode,message:result.message+' (execution: '+result.execution+')'});
+    await cindy.send(result.ok ? {type:'tool-result',callId:msg.callId,ok:true,result,...(images ? {images} : {})} : {
+      type:'tool-result',callId:msg.callId,ok:false,errorCode:result.errorCode,
+      message:result.message+' (execution: '+result.execution+')',
+      ...(result.bootDiagnostics ? {result:{execution:result.execution,bootDiagnostics:result.bootDiagnostics}} : {}),
+    });
     holdWhileRunning();
   } catch (error) {
     await cindy.send({type:'tool-result',callId:msg.callId,ok:false,errorCode:'BRIDGE_FAILED',message:String(error.message || error)+'; execution unknown, inspect before retrying.'});
