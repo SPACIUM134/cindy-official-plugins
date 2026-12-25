@@ -64,9 +64,41 @@ async function stageWriteArgs(params) {
   return { ...call, argsTransfer: transfer };
 }
 
+// A failed live wake can go to the inbox, a waiting tool or neither. Only the
+// daemon knows which happened. Keep this notice independent of message content.
+const wakeNotices = {
+  'zh-CN': {
+    not_sent: '未发起自动唤醒。\n原对话没回应，再提醒查看作品留言。',
+    unknown: '无法确认入队。\n请回原对话核对进度，先别重发。',
+  },
+  en: {
+    not_sent: 'The original chat wasn’t woken automatically. If there’s no reply, ask Cindy there to check the artifact’s feedback.',
+    unknown: 'We couldn’t confirm your message was queued. Check the original chat before resending.',
+  },
+  ja: {
+    not_sent: '自動呼び出しは行っていません。元の会話で返信がなければ、作品のコメントと依頼の確認を頼んでください。',
+    unknown: '依頼がキューに入ったか確認できません。再送する前に元の会話で進捗を確認してください。',
+  },
+  ko: {
+    not_sent: '자동으로 호출하지 않았습니다. 원래 대화에 답변이 없으면 작품의 댓글과 요청을 확인해 달라고 하세요.',
+    unknown: '요청이 대기열에 들어갔는지 확인할 수 없습니다. 다시 보내기 전에 원래 대화에서 진행 상황을 확인하세요.',
+  },
+};
+
+async function showWakeStatus(status) {
+  if (status !== 'not_sent' && status !== 'unknown') return;
+  let locale;
+  try {
+    const { context } = await cindy.request({ kind: 'app-context' });
+    locale = context?.uiLocale ?? context?.locale;
+  } catch { /* Use English when the host language is unavailable. */ }
+  const copy = Object.hasOwn(wakeNotices, locale) ? wakeNotices[locale] : wakeNotices.en;
+  await cindy.send({ type: 'notify', text: copy[status], tone: 'warning' });
+}
+
 async function answerHost({ method, params }) {
   const { id, session, url, text, requestKey } = params;
-  let answer = method === 'artifact/wake' ? 'failed' : false;
+  let answer = method === 'artifact/wake' ? 'not_sent' : false;
   try {
     if (method === 'artifact/open') {
       // The Node worker checks the attached task before sending this event.
@@ -92,7 +124,10 @@ async function answerHost({ method, params }) {
       }
     } else {
       const target = await cindy.targets.resolve({ session });
-      if (target?.kind === 'task' && target.id === session) {
+      // Sending to a bot resolves its current chat again, which may no longer be this session.
+      if (target?.kind === 'task' && target.id === session &&
+          (params.expiresAt === undefined || Date.now() < params.expiresAt)) {
+        answer = 'failed'; // From here on, a missing acknowledgement is inconclusive.
         const result = await cindy.targets.send({
           target: { kind: 'task', id: session }, requestKey, text, delivery: 'queue',
         });
@@ -105,9 +140,12 @@ async function answerHost({ method, params }) {
 }
 
 cindy.onHostMessage(async msg => {
-  if (msg.type === 'event' && msg.name === 'node-notification' &&
-      (msg.method === 'artifact/open' || msg.method === 'artifact/wake' || msg.method === 'artifact/confirm-adopt')) {
-    await answerHost(msg).catch(() => {});
+  if (msg.type === 'event' && msg.name === 'node-notification') {
+    if (msg.method === 'artifact/wake-status') {
+      await showWakeStatus(msg.params?.status).catch(() => {});
+    } else if (msg.method === 'artifact/open' || msg.method === 'artifact/wake' || msg.method === 'artifact/confirm-adopt') {
+      await answerHost(msg).catch(() => {});
+    }
     return;
   }
   if (msg.type !== 'tool-call' || !Object.hasOwn(tools, msg.tool)) return;

@@ -36,7 +36,7 @@ function harness({ accepted = true, openDuringCall = true, confirmation = { ok: 
     cindy, crypto: webcrypto, TextEncoder,
     fetch: async () => ({ ok: true, json: async () => ({ runtimeScope: 'a-state' }) }),
   });
-  return { calls, onMessage };
+  return { calls, onMessage, cindy };
 }
 
 test('cloud publishing reports only a confirmed remote receipt as published', async () => {
@@ -339,7 +339,7 @@ test('a wake acknowledges queue acceptance and retains the same request key on r
   }
 });
 
-async function startWorker(t, adapter) {
+async function startWorker(t, adapter, onNotification) {
   const { spawn } = await import('node:child_process');
   const { copyFile, mkdir, mkdtemp, writeFile } = await import('node:fs/promises');
   const { tmpdir } = await import('node:os');
@@ -374,14 +374,133 @@ async function startWorker(t, adapter) {
   async function rpc(method, params) {
     const id = ++requestId;
     worker.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
-    const reply = await replies.next();
-    assert.equal(reply.done, false);
-    const frame = JSON.parse(reply.value);
-    assert.equal(frame.id, id);
-    return frame;
+    for (;;) {
+      const reply = await replies.next();
+      assert.equal(reply.done, false);
+      const frame = JSON.parse(reply.value);
+      if (frame.id === undefined && onNotification) {
+        await onNotification(frame);
+        continue;
+      }
+      assert.equal(frame.id, id);
+      return frame;
+    }
   }
   return { rpc, scope, fixture };
 }
+
+test('only an exact task can wake, and only its accepted queue skips the fallback notice', { timeout: 5000 }, async t => {
+  const { calls, onMessage, cindy } = harness();
+  const { rpc, scope, fixture } = await startWorker(t, `
+    export function createHarness({ wake }) {
+      return {
+        async attach() { return { inbox: [] }; },
+        async call(tool, { query }, { session }) {
+          const source = { from: { kind: query === 'guest' ? 'guest' : 'owner' }, reason: query === 'comment' ? 'comment' : 'request' };
+          const answer = await wake({ session, artifactId: 'private-artifact', source, text: 'private-body' });
+          return { answer };
+        },
+        async close() {},
+      };
+    }
+  `, frame => onMessage({ type: 'event', name: 'node-notification', ...frame }));
+  cindy.node.request = async ({ method, params }) => ({ ok: true, result: (await rpc(method, params)).result });
+  cindy.request = async () => ({ ok: true, context: { locale: 'zh-CN' } });
+  const session = 'private-owner';
+  const wake = async (query = 'request') => {
+    calls.length = 0;
+    const response = await rpc('artifact/call', {
+      scope, session, workspace: fixture, tool: 'Artifact', args: { action: 'list', query },
+    });
+    return response.result.answer;
+  };
+  const notices = () => calls.filter(([, frame]) => frame.type === 'notify').map(([, frame]) => frame);
+  assert.equal(await wake('guest'), 'failed');
+  assert.equal(calls.length, 0);
+  for (const target of [
+    { kind: 'bot', id: 'private-bot' }, { kind: 'bot', id: session },
+    { kind: 'task', id: 'other' }, { kind: 'group', id: session }, null,
+  ]) {
+    cindy.targets.resolve = async () => {
+      if (!target) throw new Error('private-denial');
+      return target;
+    };
+    assert.equal(await wake('comment'), 'failed');
+    assert.equal(calls.length, 1);
+    assert.equal(notices().length, 1);
+    assert.match(notices()[0].text, /未发起自动唤醒.*原对话没回应.*查看作品留言/s);
+    assert.doesNotMatch(JSON.stringify(notices()), /private|已暂存|已送达|已入队/);
+  }
+  cindy.targets.resolve = async () => ({ kind: 'task', id: session });
+  assert.equal(await wake(), 'queued');
+  assert.equal(calls.length, 1);
+  const [kind, sent] = calls[0];
+  assert.equal(kind, 'send');
+  assert.equal(sent.delivery, 'queue');
+  assert.equal(sent.target.id, session);
+  assert.match(sent.requestKey, /^open-artifact:[a-f0-9]{64}$/);
+  assert.equal(sent.text, 'private-body');
+  for (const response of [false, null, 'true']) {
+    cindy.targets.send = async () => {
+      if (response === null) throw new Error('private-error');
+      return { accepted: response };
+    };
+    assert.equal(await wake(), 'failed');
+    assert.equal(notices().length, 1);
+    assert.match(notices()[0].text, /无法确认/);
+    assert.doesNotMatch(JSON.stringify(notices()), /private|已暂存|已送达/);
+  }
+});
+
+test('fallback notices use the host language and never echo wake data or initiate delivery', async () => {
+  for (const [locale, words] of [['zh-CN', '原对话'], ['en', 'original chat'], ['ja', '元の会話'], ['ko', '원래 대화'], ['fr', 'original chat']]) {
+    const { cindy, calls, onMessage } = harness();
+    cindy.request = async ({ kind }) => kind === 'app-context' && { ok: true, context: { uiLocale: locale, locale: 'en' } };
+    for (const status of ['not_sent', 'unknown', '__proto__']) {
+      calls.length = 0;
+      await onMessage({
+        type: 'event', name: 'node-notification', method: 'artifact/wake-status',
+        params: { status, text: 'private-message', session: 'private-session' },
+      });
+      if (status === '__proto__') {
+        assert.equal(calls.length, 0);
+        continue;
+      }
+      assert.equal(calls.length, 1);
+      const [, frame] = calls[0];
+      assert.equal(frame.type, 'notify');
+      assert.equal(frame.tone, 'warning');
+      assert.ok(frame.text.includes(words) && frame.text.length <= 200);
+      assert.doesNotMatch(JSON.stringify(frame), /private/);
+    }
+  }
+});
+
+test('a refused notice cannot trigger a retry or send a chat message', async () => {
+  const { cindy, onMessage } = harness();
+  cindy.request = async () => { throw new Error('host locale unavailable'); };
+  const frames = [];
+  cindy.send = async frame => {
+    frames.push(frame);
+    throw new Error('rate limited');
+  };
+  await onMessage({
+    type: 'event', name: 'node-notification', method: 'artifact/wake-status', params: { status: 'unknown' },
+  });
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].type, 'notify');
+  assert.match(frames[0].text, /original chat/);
+});
+
+test('a late resolution cannot start a send after the worker has fallen back', async () => {
+  const { calls, onMessage } = harness();
+  await onMessage({
+    type: 'event', name: 'node-notification', method: 'artifact/wake',
+    params: { id: 'expired', session: 'task-one', requestKey: 'same-key', text: 'Change title', expiresAt: Date.now() - 1 },
+  });
+  assert.equal(calls.some(([kind]) => kind === 'send'), false);
+  assert.notEqual(calls.at(-1)[1].params.answer, 'queued');
+});
 
 test('the worker returns pending comments immediately and waits only when none are available', { timeout: 5000 }, async t => {
   const { rpc, scope, fixture } = await startWorker(t, `
