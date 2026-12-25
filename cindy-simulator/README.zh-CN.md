@@ -154,7 +154,7 @@ iPhone、iPad、Apple TV 和 Vision Pro 共用主屏幕、截图、查看缩放�
 所有设备的实时画面都用 H.264，画面静止时不再发送数据：
 
 - **iPhone、iPad、Apple TV、Vision Pro**：由 Baguette 编码。插件补丁让实际帧率达到请求值（60fps，原先约 45）；画面停止变化后再补发 6 帧、以关键帧收尾，然后停发，画面一变立即恢复。浏览器不支持 WebCodecs 时，Apple TV 与 Vision Pro 改用 MJPEG。页面隐藏时降到 2fps。
-- **安卓**：自动设置通常先尝试 `host`。若启动中断，最多重试一次。`bootDiagnostics.attempts` 按顺序记录本次实际请求的 `requestedMode`、观察到的退出码、信号或进程错误，以及覆盖前的日志摘要（仅状态、已知渲染模式和错误级别）。`retried` 只表示是否重试。`boot` 和 `devices` 的 `rendererMode` 来自启动日志开头的 `gles_mode_selected`，无法确认时为 `unknown`，仅对可识别的模式返回 `renderer: gpu` 或 `software`。重试不能证明 GPU 故障，也不能证明已使用软件渲染。Apple Silicon Mac 上，模拟器把原生分辨率像素写入插件私有的共享文件，由 `native/android-encoder` 用 VideoToolbox 编成 H.264，像素不经 gRPC 传输，也不再每帧调用 adb。编码助手异常时自动重连，一分钟内连续两次异常则暂时改用 PNG。Intel Mac、Windows、Linux 以及不支持 WebCodecs 的页面使用不限速 PNG。
+- **安卓**：自动设置通常先尝试 `host`。若启动中断，最多重试一次。启动成功时，`bootDiagnostics.attempts` 按顺序记录本次实际请求的 `requestedMode`、观察到的退出码、信号或进程错误，以及覆盖前的日志摘要（仅状态、已知渲染模式和错误级别）。`retried` 只表示是否重试。启动失败时，Agent 从 `message` 获取简短诊断。末次日志读取过慢时仍会保留已观察到的退出码，日志摘要可能不可用。`boot` 和 `devices` 的 `rendererMode` 来自启动日志开头的 `gles_mode_selected`，无法确认时为 `unknown`，仅对可识别的模式返回 `renderer: gpu` 或 `software`。重试不能证明 GPU 故障，也不能证明已使用软件渲染。Apple Silicon Mac 上，模拟器把原生分辨率像素写入插件私有的共享文件，由 `native/android-encoder` 用 VideoToolbox 编成 H.264，像素不经 gRPC 传输，也不再每帧调用 adb。编码助手异常时自动重连，一分钟内连续两次异常则暂时改用 PNG。Intel Mac、Windows、Linux 以及不支持 WebCodecs 的页面使用不限速 PNG。
 - Agent 的截图、录帧和 OCR 不受影响，仍然读取完整的单帧。
 
 ## 手机上查看（实时屏幕）

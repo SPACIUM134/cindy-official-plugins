@@ -13,7 +13,16 @@ function fixture({mode='auto',online=false,steps=[],failAt,booted=true,onTick}={
   const avdName='cindy_'+udid.replaceAll('-',''),directory='/fixture/avd/'+avdName+'.avd';
   const meta={udid,avdName,directory,deviceType:'android:phone'};
   const children=new Set(),modes=[],events=[],clock=[];
-  let log='stale gles_mode_selected:host',now=0;
+  let log='stale gles_mode_selected:host',now=0,readCloses=0;
+  function schedule(cb,ms){
+    const timer={at:now+ms,cb};
+    clock.push(timer);clock.sort((a,b)=>a.at-b.at);
+    return timer;
+  }
+  function cancel(timer){
+    const index=clock.indexOf(timer);
+    if(index!==-1)clock.splice(index,1);
+  }
   const secret=()=>Object.assign(Error('C:\\Users\\MASK_A\\private.ini\ngrpc.token=MASK_F'),{code:'EACCES'});
   const fs={
     async readdir(dir){
@@ -34,7 +43,13 @@ function fixture({mode='auto',online=false,steps=[],failAt,booted=true,onTick}={
       events.push(flags);
       if(flags==='w'){if(failAt==='log')throw secret();log='';}
       if(flags==='r'&&failAt==='read')throw secret();
-      return {fd:7,async close(){},async read(buffer){if(failAt==='slow')now+=4000;return {bytesRead:buffer.write(log),buffer};}};
+      return {fd:7,async close(){if(flags==='r')readCloses++;},async read(buffer){
+        const step=steps[modes.length-1];
+        const delay=step?.readDelay??(failAt==='slow'?4000:0);
+        if(delay)await new Promise(resolve=>schedule(resolve,delay));
+        if(step?.readError)throw secret();
+        return {bytesRead:buffer.write(log),buffer};
+      }};
     },
   };
   const modules={
@@ -45,7 +60,7 @@ function fixture({mode='auto',online=false,steps=[],failAt,booted=true,onTick}={
   const mod={exports:{}};
   vm.runInNewContext(source,{module:mod,Buffer,require:k=>modules[k],Date:{now:()=>now},
     process:{env:{},kill(pid,sig){assert.equal(pid,42);assert.equal(sig,0);}},
-    setTimeout(cb,ms){clock.push(()=>{now+=ms;onTick?.(now,children);cb();});}});
+    setTimeout:schedule,clearTimeout:cancel});
   const api=mod.exports.createDevices({root:'/fixture',children,gpuMode:mode,
     sdk:{inspect:async()=>({ready:true,emulator:'/sdk/bin/emu',adb:'adb',images:[]})},
     run:async(_,args)=>{
@@ -63,17 +78,21 @@ function fixture({mode='auto',online=false,steps=[],failAt,booted=true,onTick}={
       return child;
     }});
   const flush=()=>new Promise(resolve=>setImmediate(resolve));
-  const tick=async()=>{assert.ok(clock.length);clock.shift()();await flush();};
+  const tick=async()=>{
+    assert.ok(clock.length);
+    const {at,cb}=clock.shift();
+    now=Math.max(at,now);onTick?.(now,children,ms=>{now+=ms;});cb();await flush();
+  };
   const boot=async(extra={})=>{
     let result,error;
     api.boot({udid,_locale:'zh-CN',_deadline:now+4000,...extra}).then(r=>result=r,e=>error=e);
     await flush();
-    for(let i=0;clock.length&&i<12;i++)await tick();
+    for(let i=0;clock.length&&!result&&!error&&i<12;i++)await tick();
     if(error)throw error;
     assert.ok(result,'boot did not settle within its original budget');
     return result;
   };
-  return {api,boot,events,modes,children,now:()=>now,disconnect:()=>{online=false;for(const c of children)c.emit('exit',0);}};
+  return {api,boot,events,modes,children,now:()=>now,tick,pending:()=>clock.length,readCloses:()=>readCloses,disconnect:()=>{online=false;for(const c of children)c.emit('exit',0);}};
 }
 const exit=code=>child=>child.emit('exit',code,null);
 const selected=mode=>'INFO | emuglConfig_init: gles_mode_selected:'+mode+'\n';
@@ -228,6 +247,9 @@ test('Android boot failure returns the safe attempts through the Agent tool brid
         if(method==='device_hold')return {ok:true,result:{running:false}};
         assert.equal(method,'device');
         try{await f.boot(params);}catch(e){
+          assert.equal(e.bootDiagnostics.attempts[0].log.severity,'PANIC');
+          assert.equal(e.bootDiagnostics.retried,mode==='auto');
+          assert.equal(e.bootDiagnostics.attempts[0].requestedMode,mode==='software'?'software':'host');
           return {ok:true,result:{ok:false,errorCode:e.code,message:e.message,execution:e.execution,
             bootDiagnostics:e.bootDiagnostics,busy:{sensitive:'MASK_B'},_modelImages:['MASK_C']}};
         }
@@ -238,11 +260,51 @@ test('Android boot failure returns the safe attempts through the Agent tool brid
     await receive({type:'tool-call',tool:'device',callId:'boot',args:{action:'boot',udid}});
     assert.equal(reply.ok,false);
     assert.equal(reply.errorCode,'ANDROID_BOOT_FAILED');
-    assert.equal(reply.result?.bootDiagnostics?.attempts[0].log.severity,'PANIC');
-    assert.equal(reply.result.bootDiagnostics.retried,mode==='auto');
-    assert.equal(reply.result.bootDiagnostics.attempts[0].requestedMode,mode==='software'?'software':'host');
+    // The host retains only ok, errorCode and message for failed tool calls.
+    assert.match(reply.message,/首轮日志.*PANIC.*渲染模式 host/);
+    assert.equal(reply.result,undefined);
     if(mode==='software')assert.match(reply.message,/software.*未重试.*17/);
+    else assert.match(reply.message,/首次以 host.*17.*auto.*9/);
+    for(const fact of ['PANIC','退出码 17','execution: unknown',mode==='auto'?'重试一次':'未重试']){
+      assert.equal(reply.message.split(fact).length,2,fact+' should appear once');
+    }
     assert.doesNotMatch(JSON.stringify(reply),/MASK_|\/home|grpc\.token|_modelImages/);
+  }
+});
+
+test('Android boot bounds the final log read and ignores a late result or failure',async()=>{
+  for(const [readDelay,readError,lag=0] of [[4000,false],[4000,true],[40,false],[4000,false,950]]){
+    const f=fixture({steps:[{log:selected('host')+'PANIC: /home/MASK_A',readDelay,readError}],onTick(now,children,elapse){
+      if(now!==3000)return;
+      elapse(lag); // A delayed poll may leave less time than one more interval.
+      for(const child of children)child.emit('exit',17,null);
+    }});
+    const error=await f.boot().catch(e=>e);
+    assert.equal(error.code,'ANDROID_BOOT_TIMEOUT');
+    assert.equal(error.execution,'unknown');
+    assert.equal(error.bootDiagnostics.stage,'discovery');
+    assert.equal(error.bootDiagnostics.retried,false);
+    const [attempt]=error.bootDiagnostics.attempts;
+    assert.equal(attempt.exitCode,17);
+    assert.match(error.message,/17.*未启动重试进程.*超时/);
+    assert.ok(f.now()<=4000,'boot settled at '+f.now()+' ms for a 4000 ms budget');
+    if(readDelay===40){
+      assert.equal(f.now(),3040);
+      assert.equal(attempt.log.severity,'PANIC');
+      assert.equal(attempt.log.rendererMode,'host');
+    }else{
+      assert.equal(f.now(),lag?4000:3500);
+      assert.equal(attempt.log.status,'unavailable');
+      assert.equal(f.readCloses(),0);
+      const before=error.message+JSON.stringify(error);
+      await f.tick(); // The underlying file operation finishes after the caller has returned.
+      assert.equal(f.now(),7000+lag);
+      assert.equal(error.message+JSON.stringify(error),before);
+    }
+    assert.doesNotMatch(error.message+JSON.stringify(error),/MASK_|\/home|grpc\.token|GPU/);
+    assert.equal(f.readCloses(),1);
+    assert.equal(f.pending(),0);
+    assert.deepEqual(f.modes,['host']);
   }
 });
 

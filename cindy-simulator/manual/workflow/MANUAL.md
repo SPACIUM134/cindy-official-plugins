@@ -35,7 +35,7 @@ Agent 的坐标点击、完整手势、Home 和截图与画面页共用实时连
 真机不参与闲置/批量关机、抹除、删除及内存模式。关闭插件保留手机、业务 App 和已安装的测试组件。暂不支持安卓真机、IPA、模拟定位/权限/网络、录制联系表、OCR 回退或硬件按键长按。
 ## 安卓启动结果
 
-`device action=boot` 的 `bootDiagnostics.attempts` 按顺序列出本次启动请求的 `requestedMode`。复用运行中的设备时没有新的尝试。若 `retried=true`，向用户简短说明一次首轮事件、重试方式和就绪状态，可直接使用 `notice`。以 `rendererMode` 为日志观测值，`unknown` 表示未确认。不要根据 `auto`、进程退出或重试推断软件渲染或显卡故障。超时先查 `devices`，不要自动重启。
+`device action=boot` 成功时，`bootDiagnostics.attempts` 按顺序列出本次启动请求的 `requestedMode`。复用运行中的设备时没有新的尝试。若 `retried=true`，向用户简短说明一次首轮事件、重试方式和就绪状态，可直接使用 `notice`。启动失败时以 `errorCode` 和 `message` 为准，简述其中的实际观察，不要重复解释重试过程。以 `rendererMode` 为日志观测值，`unknown` 表示未确认。不要根据 `auto`、进程退出或重试推断软件渲染或显卡故障。超时先查 `devices`，不要自动重启。
 
 ## 模拟器电脑声音
 

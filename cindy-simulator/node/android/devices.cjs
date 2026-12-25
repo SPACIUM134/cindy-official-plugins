@@ -62,7 +62,16 @@ function bootDiagnostics(attempts,locale,rendererMode){
   }
   return result;
 }
-function bootFailure(error,stage,attempts,locale){
+// Failed tool calls reach the Agent as code + message only. Add just the
+// whitelisted log markers, never repeat the attempt or retry explanation.
+function logHint({log},index,zh){
+  if(!log)return '';
+  const label=zh?(index?'重试日志':'首轮日志'):(index?'Retry log':'First log');
+  const marks=[log.severity,log.rendererMode&&(zh?'渲染模式 ':'renderer mode ')+log.rendererMode].filter(Boolean);
+  const detail=marks.join(zh?'，':', ')||(log.status==='unavailable'?(zh?'不可用':'unavailable'):(zh?'无可用标记':'no recognized markers'));
+  return zh?`${label}（${detail}）。`:`${label} (${detail}).`;
+}
+function bootFailure(error,stage,attempts,{_locale:locale,_agent}){
   const diagnostics={...bootDiagnostics(attempts,locale),stage};
   const code=processErrors.has(error.code)||['ANDROID_BOOT_FAILED','ANDROID_BOOT_TIMEOUT','DEVICE_DISCOVERY_UNCONFIRMED'].includes(error.code)?error.code:'ANDROID_BOOT_FAILED';
   const zh=locale==='zh-CN',last=attempts.at(-1);
@@ -80,7 +89,8 @@ function bootFailure(error,stage,attempts,locale){
     `Requested ${last.requestedMode} mode. No retry started.`);
   const prefix=stopped?(zh?`首次 host 启动中断（${eventLabel(last,zh)}），未启动重试进程。`:
     `The first host attempt stopped (${eventLabel(last,zh)}). No retry process started.`):diagnostics.notice||single;
-  const message=[prefix,status].filter(Boolean).join(zh?'':' ');
+  const hints=_agent===true?attempts.map((attempt,i)=>logHint(attempt,i,zh)):[];
+  const message=[prefix,status,...hints].filter(Boolean).join(zh?'':' ');
   return Object.assign(fail(code,message,attempts.length||error.execution==='unknown'?'unknown':'not_executed'),{bootDiagnostics:diagnostics});
 }
 const MODELS=[
@@ -271,11 +281,21 @@ function createDevices({root,sdk,run,children,spawn:launchProcess=spawn,gpuMode:
       // An exit during the last sleep is still evidence. Do not start another
       // process or extend the readiness window just to collect it.
       const last=attempts.at(-1);
-      if(last&&!last.log&&!processes.has(d.udid)&&Date.now()<deadline)last.log=await readBootLog(d);
+      const remaining=deadline-Date.now();
+      if(last&&!last.log&&!processes.has(d.udid)&&remaining>0){
+        // Spend at most one poll interval within the existing budget. A late
+        // read owns its handle and cannot update the receipt after the race.
+        let timer;
+        try{
+          last.log=await Promise.race([readBootLog(d),new Promise(resolve=>{
+            timer=setTimeout(()=>resolve({status:'unavailable'}),Math.min(500,remaining));
+          })]);
+        }finally{clearTimeout(timer);}
+      }
       throw fail('ANDROID_BOOT_TIMEOUT','Android readiness could not be confirmed.','unknown');
     }catch(error){
       if(['INVALID_DEVICE','DEVICE_METADATA_INVALID','DEVICE_NOT_OWNED','AUDIO_RESTART_REQUIRED','ANDROID_HOST_UNSUPPORTED','ANDROID_SETUP_REQUIRED'].includes(error.code))throw error;
-      throw bootFailure(error,stage,attempts,p._locale);
+      throw bootFailure(error,stage,attempts,p);
     }
   }
   async function shutdown(p){
