@@ -105,9 +105,9 @@ async function onWake(params) {
   const expiresAt = Date.now() + hostTimeoutMs;
   const answer = await callHost('artifact/wake', { session, text, requestKey, expiresAt }, 'failed');
   if (answer === 'queued') return 'queued';
-  // This is the one decision point for both replies and timeouts. A late
-  // host completion cannot replace the fallback or produce a second notice.
-  send({ method: 'artifact/wake-status', params: { status: answer === 'not_sent' ? 'not_sent' : 'unknown' } });
+  // A late completion cannot change this attempt. A later attach can replay
+  // the same wake, so pass its session-scoped digest to the notice handler.
+  send({ method: 'artifact/wake-status', params: { requestKey, status: answer === 'not_sent' ? 'not_sent' : 'unknown' } });
   return 'failed';
 }
 

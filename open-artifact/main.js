@@ -85,8 +85,24 @@ const wakeNotices = {
   },
 };
 
-async function showWakeStatus(status) {
+const recentWakeNotices = new Map();
+const wakeNoticeWindowMs = 60000;
+const maxWakeNotices = 128;
+
+async function showWakeStatus(status, requestKey) {
   if (status !== 'not_sent' && status !== 'unknown') return;
+  // The worker hashes the original session into requestKey. Suppress only
+  // repeated notices, including replays while the first locale lookup is pending.
+  if (typeof requestKey === 'string' && /^open-artifact:[a-f0-9]{64}$/.test(requestKey)) {
+    const now = Date.now();
+    for (const [key, time] of recentWakeNotices) {
+      if (time > now || now - time >= wakeNoticeWindowMs) recentWakeNotices.delete(key);
+    }
+    const key = `${requestKey}:${status}`;
+    if (recentWakeNotices.has(key)) return;
+    if (recentWakeNotices.size >= maxWakeNotices) recentWakeNotices.delete(recentWakeNotices.keys().next().value);
+    recentWakeNotices.set(key, now);
+  }
   let locale;
   try {
     const { context } = await cindy.request({ kind: 'app-context' });
@@ -142,7 +158,7 @@ async function answerHost({ method, params }) {
 cindy.onHostMessage(async msg => {
   if (msg.type === 'event' && msg.name === 'node-notification') {
     if (msg.method === 'artifact/wake-status') {
-      await showWakeStatus(msg.params?.status).catch(() => {});
+      await showWakeStatus(msg.params?.status, msg.params?.requestKey).catch(() => {});
     } else if (msg.method === 'artifact/open' || msg.method === 'artifact/wake' || msg.method === 'artifact/confirm-adopt') {
       await answerHost(msg).catch(() => {});
     }

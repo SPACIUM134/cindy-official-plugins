@@ -6,7 +6,7 @@ import test from 'node:test';
 
 const source = await readFile(new URL('../open-artifact/main.js', import.meta.url), 'utf8');
 
-function harness({ accepted = true, openDuringCall = true, confirmation = { ok: true, confirmed: true }, nodeResponse } = {}) {
+function harness({ accepted = true, openDuringCall = true, confirmation = { ok: true, confirmed: true }, nodeResponse, clock = Date } = {}) {
   let onMessage;
   const calls = [];
   const cindy = {
@@ -33,7 +33,7 @@ function harness({ accepted = true, openDuringCall = true, confirmation = { ok: 
     },
   };
   runInNewContext(source, {
-    cindy, crypto: webcrypto, TextEncoder,
+    cindy, crypto: webcrypto, TextEncoder, Date: clock,
     fetch: async () => ({ ok: true, json: async () => ({ runtimeScope: 'a-state' }) }),
   });
   return { calls, onMessage, cindy };
@@ -393,11 +393,13 @@ test('only an exact task can wake, and only its accepted queue skips the fallbac
   const { calls, onMessage, cindy } = harness();
   const { rpc, scope, fixture } = await startWorker(t, `
     export function createHarness({ wake }) {
+      // Exercise each target and response with a distinct event.
+      let nextArtifact = 1;
       return {
         async attach() { return { inbox: [] }; },
         async call(tool, { query }, { session }) {
           const source = { from: { kind: query === 'guest' ? 'guest' : 'owner' }, reason: query === 'comment' ? 'comment' : 'request' };
-          const answer = await wake({ session, artifactId: 'private-artifact', source, text: 'private-body' });
+          const answer = await wake({ session, artifactId: 'private-artifact-' + nextArtifact++, source, text: 'private-body' });
           return { answer };
         },
         async close() {},
@@ -450,6 +452,123 @@ test('only an exact task can wake, and only its accepted queue skips the fallbac
     assert.match(notices()[0].text, /无法确认/);
     assert.doesNotMatch(JSON.stringify(notices()), /private|已暂存|已送达/);
   }
+});
+
+test('an inbox wake replayed by a URL-free list or reconnect is claimed once without a second notice', { timeout: 5000 }, async t => {
+  let now = 0;
+  const { calls, onMessage, cindy } = harness({ clock: { now: () => now }, accepted: false });
+  const adapter = new URL('../open-artifact/vendor/adapter.mjs', import.meta.url);
+  const wakes = [];
+  const statuses = [];
+  const { rpc, scope, fixture } = await startWorker(t, `
+    import { createHarness as bundled } from ${JSON.stringify(adapter.href)};
+    export async function createHarness(options) {
+      const kit = await bundled({ ...options, autoStart: false });
+      const inbox = [];
+      let reconnect = false;
+      kit.client.attach = async caller => {
+        if (reconnect && inbox.length) await kit.client.options.onReattach(caller, { inbox: inbox.splice(0) });
+        return { key: caller.session, inbox: inbox.splice(0) };
+      };
+      kit.client.callTool = async (tool, args, caller) => {
+        if (args.query) {
+          reconnect = args.query === 'reconnect';
+          const item = {
+            kind: 'wake', text: 'private-body', artifactId: 'private-artifact',
+            source: { from: { kind: 'owner' }, reason: 'request', requests: ['private-id'] },
+          };
+          const { status } = await kit.client.options.handlers['wake.deliver']({ ...item, ...caller });
+          if (status === 'failed') inbox.push(item);
+        }
+        return { artifacts: [] };
+      };
+      return kit;
+    }
+  `, frame => {
+    if (frame.method === 'artifact/wake') wakes.push(frame.params.requestKey);
+    if (frame.method === 'artifact/wake-status') statuses.push(frame.params);
+    return onMessage({ type: 'event', name: 'node-notification', ...frame });
+  });
+  cindy.node.request = async ({ method, params }) => ({ ok: true, result: (await rpc(method, params)).result });
+  const list = async (session, query) => {
+    const frame = await rpc('artifact/call', { scope, session, workspace: fixture, tool: 'Artifact', args: { action: 'list', query } });
+    assert.equal(frame.error, undefined);
+    return frame.result.messages ?? [];
+  };
+  const notices = () => calls.filter(([, frame]) => frame.type === 'notify');
+  const sends = () => calls.filter(([kind]) => kind === 'send').map(([, frame]) => frame.requestKey);
+  const task = cindy.targets.resolve;
+  const sessions = new Set();
+  for (const mode of ['list', 'reconnect', 'unconfirmed']) {
+    cindy.targets.resolve = mode === 'unconfirmed' ? task : async () => ({ kind: 'bot', id: 'private-bot' });
+    for (const gap of [4999, 5000, 8000]) {
+      // Every session uses the same artifact, request and body.
+      const session = 'private-' + mode + gap;
+      sessions.add(session);
+      calls.length = 0;
+      const before = wakes.length;
+      assert.deepEqual(await list(session, mode), []);
+      assert.equal(wakes.length, before + 1);
+      const key = wakes.at(-1);
+      assert.match(key, /^open-artifact:[a-f0-9]{64}$/);
+      assert.equal(notices().length, 1);
+      assert.deepEqual(sends(), mode === 'unconfirmed' ? [key] : []);
+      now += gap;
+      assert.deepEqual(await list(session), ['private-body']);
+      assert.deepEqual(await list(session), []);
+      assert.deepEqual(wakes.slice(before), [key, key]);
+      // A later attach can call send again with the same key. The notice itself never retries.
+      assert.deepEqual(sends(), mode === 'unconfirmed' ? [key, key] : []);
+      assert.equal(notices().length, 1);
+      assert.doesNotMatch(JSON.stringify(notices()), /private|open-artifact:/);
+    }
+  }
+  assert.equal(new Set(wakes).size, sessions.size);
+  assert.equal(statuses.length, wakes.length);
+  for (const [i, params] of statuses.entries()) {
+    assert.deepEqual(Object.keys(params).sort(), ['requestKey', 'status']);
+    assert.equal(params.requestKey, wakes[i]);
+  }
+});
+
+test('wake notices separate keys and statuses, expire from the first attempt and evict the oldest entry', async () => {
+  let now = 0;
+  const { calls, cindy, onMessage } = harness({ clock: { now: () => now } });
+  cindy.request = async () => ({ context: { locale: 'en' } });
+  const notify = (id, status = 'not_sent') => onMessage({
+    type: 'event', name: 'node-notification', method: 'artifact/wake-status',
+    params: { status, requestKey: 'open-artifact:' + id.toString(16).padStart(64, '0') },
+  });
+  await Promise.all([notify(0), notify(0)]);
+  assert.equal(calls.length, 1);
+  await notify(0, 'unknown');
+  await notify(1);
+  await notify(0);
+  assert.equal(calls.length, 3);
+  assert.notEqual(calls[0][1].text, calls[1][1].text);
+  now = 59999;
+  await notify(0);
+  assert.equal(calls.length, 3);
+  now = 60000;
+  await notify(0);
+  assert.equal(calls.length, 4);
+
+  calls.length = 0;
+  for (let id = 1; id < 128; id++) await notify(id);
+  assert.equal(calls.length, 127);
+  calls.length = 0;
+  await notify(0);
+  assert.equal(calls.length, 0);
+  await notify(128);
+  assert.equal(calls.length, 1);
+  await notify(1);
+  assert.equal(calls.length, 1);
+  await notify(0);
+  assert.equal(calls.length, 2);
+  now = 0; // A clock correction must not suppress the notice indefinitely.
+  await notify(0);
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every(([, frame]) => frame.type === 'notify' && !JSON.stringify(frame).includes('open-artifact:')));
 });
 
 test('fallback notices use the host language and never echo wake data or initiate delivery', async () => {
