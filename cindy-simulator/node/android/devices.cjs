@@ -80,7 +80,11 @@ function bootFailure(error,stage,attempts,{_locale:locale,_agent}){
   const step=steps[stage]||stage.replaceAll('_',' ');
   const stopped=last?.requestedMode==='host'&&last.log;
   const lateExit=code==='ANDROID_BOOT_TIMEOUT'&&!stopped&&(last?.exitCode!==undefined||last?.processError);
-  const detail=stage==='process'?eventLabel(last,zh):lateExit?[step,eventLabel(last,zh)].join(zh?'，':', '):step;
+  // Discovery can fail after exit. Keep the stage and only add the current
+  // exit code if the host-attempt summary does not already include it.
+  const discoveryExit=stage==='discovery'&&!stopped&&Number.isSafeInteger(last?.exitCode);
+  const observed=lateExit?last:discoveryExit?{exitCode:last.exitCode}:null;
+  const detail=stage==='process'?eventLabel(last,zh):observed?[step,eventLabel(observed,zh)].join(zh?'，':', '):step;
   const cause=code==='ANDROID_BOOT_TIMEOUT'?(zh?'安卓启动超时':'Android startup timed out')
     :(zh?'安卓启动未完成':'Android startup did not complete');
   const status=zh?`${cause}（${detail}）。请先刷新设备列表。`:`${cause} (${detail}). Refresh the device list before retrying.`;

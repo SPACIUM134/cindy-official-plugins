@@ -27,7 +27,7 @@ function fixture({mode='auto',online=false,steps=[],failAt,booted=true,onTick}={
   const fs={
     async readdir(dir){
       if(dir==='/fixture/avd')return [udid+'.json'];
-      if((failAt==='discovery'&&modes.length)||failAt==='initial')throw secret();
+      if(failAt==='initial'||(failAt==='discovery'&&modes.length)||(failAt==='retry-discovery'&&modes.length===2))throw secret();
       return online?['pid_42.ini']:[];
     },
     async readFile(file){
@@ -206,6 +206,47 @@ test('Android startup errors keep only their step and safe code, never a prior l
     assert.ok(!f.events.includes('r'));
   }
 });
+test('Android discovery reports a confirmed exit from the current launch once on the page and in the Agent message',async()=>{
+  for(const _locale of ['zh-CN','en'])for(const _agent of [false,true]){
+    const zh=_locale==='zh-CN',stage=zh?'查找设备':'discovery',label=zh?'退出码 ':'exit code ';
+    for(const mode of ['auto','software']){
+      for(const code of [17,0]){
+        const f=fixture({mode,failAt:'discovery',steps:[{event:exit(code),log:'PANIC: MASK_RAW'}]});
+        const e=await f.boot({_locale,_agent}).catch(e=>e);
+        assert.equal(e.code,'EACCES');assert.equal(e.execution,'unknown');
+        assert.equal(e.bootDiagnostics.stage,'discovery');
+        assert.equal(e.bootDiagnostics.attempts[0].exitCode,code);
+        assert.ok(e.message.includes(stage+(zh?'，':', ')+label+code));
+        assert.equal(e.message.split(label).length,2);
+        assert.doesNotMatch(e.message,/MASK_|PANIC|private\.ini|grpc\.token|GPU/);
+        assert.deepEqual(f.events,['w']);
+        assert.deepEqual(f.modes,[mode==='auto'?'host':mode]);
+      }
+    }
+  }
+});
+
+test('Android discovery never reuses an earlier exit or turns an error, signal or late event into a retry exit code',async()=>{
+  for(const [event,code] of [
+    [exit(9),9],[undefined,undefined],[child=>child.emit('exit',null,'SIGTERM'),null],[child=>child.emit('error',{code:'EIO'}),undefined],
+  ]){
+    const f=fixture({failAt:'retry-discovery',steps:[{event:exit(7),log:'ERROR: MASK_FIRST'},{event}]});
+    const e=await f.boot({_agent:true}).catch(e=>e);
+    assert.equal(e.code,'EACCES');assert.equal(e.bootDiagnostics.stage,'discovery');
+    assert.equal(e.bootDiagnostics.attempts[1].exitCode,code);
+    assert.deepEqual(f.modes,['host','auto']);assert.deepEqual(f.events,['w','r','w']);
+    assert.match(e.message,/退出码 7.*auto.*查找设备/);
+    assert.deepEqual(e.message.match(/退出码 \d+/g),code===9?['退出码 7','退出码 9']:['退出码 7']);
+    assert.doesNotMatch(e.message,/MASK_|SIGTERM|EIO|进程已停止|GPU/);
+    if(!event){
+      assert.equal(f.children.size,1);
+      const snapshot=e.message+JSON.stringify(e.bootDiagnostics);
+      for(const child of f.children)child.emit('exit',9,null);
+      assert.equal(e.message+JSON.stringify(e.bootDiagnostics),snapshot);
+    }
+  }
+});
+
 test('Android marks an observed stop request without changing the module retry policy',async()=>{
   let stop;
   const f=fixture({steps:[{event:(_,api)=>{stop=api.shutdown({udid});}},{online:true}]});
@@ -225,6 +266,7 @@ test('Android retains first evidence if the retry never starts or the budget exp
       assert.equal(e.bootDiagnostics.retried,false);
       assert.equal(e.bootDiagnostics.attempts[0].log.severity,'PANIC');
       assert.match(e.message,/17.*未启动重试进程/);
+      assert.equal(e.message.split('退出码 17').length,2);
       assert.doesNotMatch(e.message,/MASK_|已用|已就绪/);
       return true;
     });
@@ -319,6 +361,7 @@ test('Android boot keeps the exit from the final sleep without another launch or
       assert.equal(e.code,'ANDROID_BOOT_TIMEOUT');
       assert.equal(e.bootDiagnostics.retried,retried);
       assert.match(e.message,retried?/17.*auto.*9/:/17/);
+      assert.deepEqual(e.message.match(/退出码 \d+/g),retried?['退出码 17','退出码 9']:['退出码 17']);
       assert.equal(e.bootDiagnostics.attempts.at(-1).log?.severity,'FATAL');
       assert.doesNotMatch(e.message+JSON.stringify(e.bootDiagnostics),/MASK_|GPU|已就绪/);
       return true;
