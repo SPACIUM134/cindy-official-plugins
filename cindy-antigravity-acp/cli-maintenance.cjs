@@ -1,6 +1,6 @@
 'use strict';
 
-const { createHash } = require('node:crypto');
+const { createHash, randomBytes } = require('node:crypto');
 const { execFile, spawn } = require('node:child_process');
 const { createReadStream } = require('node:fs');
 const fs = require('node:fs/promises');
@@ -63,33 +63,64 @@ async function json(url, headers) {
   } catch { fail('source'); }
 }
 
-// The lock covers activation as well as writes to the single Windows cache slot.
-// Reap only a dead owner's marker. rmdir cannot remove a new owner's non-empty lock.
+// Never unlink a shared lock by name. A published lock always contains its unique
+// owner's stage, so even a delayed rmdir of an old empty lock cannot remove it.
+const claimPrefix = '.agy-claim-';
+const ownerPattern = /^([1-9]\d*)-[a-f0-9]{32}$/;
+
+function deadOwner(owner) {
+  // Also recognize PID-only stages left behind by an earlier worker.
+  const pid = ownerPattern.exec(owner)?.[1] ?? (/^[1-9]\d*$/.test(owner) ? owner : null);
+  if (!pid) return false;
+  try { process.kill(Number(pid), 0); }
+  catch (error) { return error.code === 'ESRCH'; }
+  return false;
+}
+
+async function reclaimWindowsLock(lock) {
+  const stat = await fs.lstat(lock).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  if (!stat) return;
+  if (!stat.isDirectory()) fail('busy');
+  const entries = await fs.readdir(lock);
+  if (entries.length === 1 && deadOwner(entries[0])) {
+    const abandoned = path.join(lock, entries[0]);
+    if (!(await fs.lstat(abandoned)).isDirectory()) fail('busy');
+    await fs.rm(path.join(abandoned, 'agy.exe'), { force: true });
+    await fs.rmdir(abandoned).catch(() => fail('busy'));
+  } else if (entries.length || Date.now() - stat.mtimeMs < 30000) fail('busy');
+  await fs.rmdir(lock).catch(() => fail('busy'));
+}
+
 async function windowsStage(bin) {
   const lock = path.join(bin, '.agy-download.lock');
-  const stage = path.join(lock, String(process.pid));
-  try {
-    await fs.mkdir(lock);
-  } catch (error) {
-    if (error.code !== 'EEXIST') throw error;
-    const stat = await fs.lstat(lock);
-    if (!stat.isDirectory()) fail('busy');
-    const entries = await fs.readdir(lock);
-    if (entries.length === 1 && /^[1-9]\d*$/.test(entries[0])) {
-      let dead = false;
-      try { process.kill(Number(entries[0]), 0); }
-      catch (err) { dead = err.code === 'ESRCH'; }
-      if (!dead) fail('busy');
-      const abandoned = path.join(lock, entries[0]);
-      if (!(await fs.lstat(abandoned)).isDirectory()) fail('busy');
-      await fs.rm(path.join(abandoned, 'agy.exe'), { force: true });
-      await fs.rmdir(abandoned).catch(() => fail('busy'));
-    } else if (entries.length || Date.now() - stat.mtimeMs < 30000) fail('busy');
-    await fs.rmdir(lock).catch(() => fail('busy'));
-    await fs.mkdir(lock).catch(() => fail('busy'));
+  await reclaimWindowsLock(lock);
+  // A crash before publication can leave only an empty private claim and stage.
+  for (const entry of await fs.readdir(bin, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !entry.name.startsWith(claimPrefix)) continue;
+    const name = entry.name.slice(claimPrefix.length);
+    if (!ownerPattern.test(name) || !deadOwner(name)) continue;
+    const abandoned = path.join(bin, entry.name);
+    await fs.rmdir(path.join(abandoned, name)).catch(() => {});
+    await fs.rmdir(abandoned).catch(() => {});
   }
-  await fs.mkdir(stage);
-  return stage;
+
+  const owner = process.pid + '-' + randomBytes(16).toString('hex');
+  const claim = path.join(bin, claimPrefix + owner);
+  await fs.mkdir(claim);
+  try {
+    await fs.mkdir(path.join(claim, owner));
+    // Same-volume rename publishes both directories at once. It cannot replace
+    // another non-empty claim, even if both workers observed an absent lock.
+    await fs.rename(claim, lock);
+    return path.join(lock, owner);
+  } catch (error) {
+    await fs.rmdir(path.join(claim, owner)).catch(() => {});
+    await fs.rmdir(claim).catch(() => {});
+    if (['EEXIST', 'ENOTEMPTY', 'EPERM', 'EACCES'].includes(error.code)) fail('busy');
+    throw error;
+  }
 }
 
 const fingerprint = value => createHash('sha256').update(value).digest('hex');

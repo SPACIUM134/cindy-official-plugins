@@ -17,7 +17,7 @@ const release = { version: '2.0.0', sha512: createHash('sha512').update(payload)
 // A fresh worker per attempt. Never run a downloaded binary or resolve a real installation.
 const worker = `
   const [root, dir, origin, config] = process.argv.slice(1);
-  const { release, probe, cancel, timeout, crash, arch, changed, install } = JSON.parse(config);
+  const { release, probe, cancel, timeout, crash, arch, changed, install, race } = JSON.parse(config);
   const fs = require('node:fs'), path = require('node:path');
   const target = path.join(dir, 'agy', 'bin', 'agy.exe');
   if (timeout === 'stall') {
@@ -28,6 +28,38 @@ const worker = `
     const deadline = AbortSignal.timeout;
     AbortSignal.timeout = ms => deadline(ms === 720000 ? 500 : ms);
   }
+  // Pause the old observer immediately before reclaim, and the winner just after publication.
+  const request = global.fetch;
+  if (race) {
+    const io = fs.promises;
+    const lock = path.join(path.dirname(target), '.agy-download.lock');
+    const { mkdir, rmdir, rename } = io;
+    if (race === 'A') io.rmdir = async (file, ...args) => {
+      if (file === lock) {
+        io.rmdir = rmdir;
+        await request(origin + '/reclaim');
+      }
+      return rmdir(file, ...args);
+    };
+    if (race === 'contender' || race === 'crash') io.rename = async (from, to) => {
+      if (to === lock) {
+        if (race === 'crash') process.exit(4);
+        await request(origin + '/reclaim');
+      }
+      return rename(from, to);
+    };
+    if (race === 'B') {
+      io.mkdir = async (file, ...args) => {
+        const result = await mkdir(file, ...args);
+        if (file === lock) await request(origin + '/publish');
+        return result;
+      };
+      io.rename = async (from, to) => {
+        await rename(from, to);
+        if (to === lock) await request(origin + '/publish');
+      };
+    }
+  }
   const maintenance = require(path.join(root, 'cli-maintenance.cjs'));
   let checks = 0;
   const dependencies = {
@@ -35,17 +67,27 @@ const worker = `
       readCustomAgyConfig: () => ({ kind: 'none' }),
       detectAgy: () => {
         if (!fs.existsSync(target)) return { available: false };
+        if (['A', 'B', 'contender'].includes(race)) {
+          return { available: true, path: target, version: fs.readFileSync(target, 'utf8') };
+        }
         const old = fs.readFileSync(target, 'utf8') === 'old';
         const version = changed && ++checks > 1 ? '3.0.0' : old ? '1.0.0' : release.version;
         return { available: true, path: target, version };
       },
     },
-    './cli-maintenance.cjs': { ...maintenance, run: async () => ({ stdout: probe || release.version, stderr: '' }) },
+    './cli-maintenance.cjs': { ...maintenance, run: async () => {
+      if (race === 'crash-at-probe') process.exit(5);
+      if (race === 'lost-owner') {
+        const lock = path.join(path.dirname(target), '.agy-download.lock');
+        fs.renameSync(lock, path.join(dir, 'displaced'));
+        fs.mkdirSync(lock);
+      }
+      return { stdout: probe || release.version, stderr: '' };
+    } },
   };
   const context = { module: {}, process: { platform: 'win32', arch: arch || 'x64', env: { LOCALAPPDATA: dir } },
     URL, require: id => dependencies[id] ?? require(id) };
   require('node:vm').runInNewContext(fs.readFileSync(path.join(root, 'cli-installer.cjs'), 'utf8'), context);
-  const request = global.fetch;
   global.fetch = async (url, options) => {
     if (url.hostname.endsWith('.run.app')) return Response.json(release);
     if (url.origin !== 'https://storage.googleapis.com' || options.redirect !== 'manual') process.exit(2);
@@ -119,7 +161,7 @@ async function fixture(t, { first = 'drop', second = 'ok', tag = '"one"', instal
     const { result, progress } = JSON.parse(stdout);
     t.diagnostic(JSON.stringify({ result, progress, requests, files: fs.readdirSync(bin) }));
     if (result.error && install) assert.ok(!fs.existsSync(target));
-    else if (result.error) assert.ok(fs.readFileSync(target).equals(Buffer.from('old')));
+    else if (result.error) assert.equal(fs.readFileSync(target, 'utf8'), options.expectedTarget || 'old');
     else assert.ok(fs.readFileSync(target).equals(payload));
     return result;
   }
@@ -243,4 +285,115 @@ test('Windows does not reuse a strong ETag from a different redirect target', as
   assert.ok((await attempt()).error);
   assert.equal((await attempt()).state, 'installed');
   assert.deepEqual(requests.map(r => r.range), [undefined, 'bytes=60000-', 'bytes=60000-', undefined]);
+});
+
+test('a crash before publishing the claim leaves no blocking lock', async t => {
+  const { attempt, requests, bin } = await fixture(t, { first: 'ok' });
+  await assert.rejects(attempt({ race: 'crash' }), { code: 4 });
+  assert.equal(requests.length, 0);
+  assert.equal((await attempt()).state, 'installed');
+  assert.deepEqual(fs.readdirSync(bin), ['agy.exe']);
+});
+
+test('a crashed probe leaves a staged executable that the next owner can reclaim', async t => {
+  const { attempt, bin } = await fixture(t, { first: 'ok' });
+  await assert.rejects(attempt({ race: 'crash-at-probe' }), { code: 5 });
+  const lock = path.join(bin, '.agy-download.lock');
+  const [owner] = fs.readdirSync(lock);
+  assert.ok(fs.existsSync(path.join(lock, owner, 'agy.exe')));
+  assert.equal(fs.readFileSync(path.join(bin, 'agy.exe'), 'utf8'), 'old');
+  assert.equal((await attempt()).state, 'installed');
+  assert.deepEqual(fs.readdirSync(bin), ['agy.exe']);
+});
+
+test('a recent empty lock and a live legacy owner are never reclaimed by age', async t => {
+  const { attempt, bin, requests } = await fixture(t);
+  const lock = path.join(bin, '.agy-download.lock');
+  fs.mkdirSync(lock);
+  assert.equal((await attempt()).error, 'busy');
+  const owner = String(process.pid);
+  fs.mkdirSync(path.join(lock, owner));
+  fs.utimesSync(lock, 0, 0);
+  assert.equal((await attempt()).error, 'busy');
+  assert.deepEqual(fs.readdirSync(lock), [owner]);
+  assert.equal(requests.length, 0);
+});
+
+test('loss of ownership during probe prevents activation and leaves the replacement lock alone', async t => {
+  const { attempt, bin } = await fixture(t, { first: 'ok' });
+  assert.equal((await attempt({ race: 'lost-owner' })).error, 'busy');
+  assert.deepEqual(fs.readdirSync(bin), ['.agy-download.lock', 'agy.exe']);
+});
+
+test('a newer target appearing during the download is preserved', async t => {
+  const { attempt, firstRequest, bin, requests } = await fixture(t, { first: 'stall' });
+  const pending = attempt({ expectedTarget: '3.0.0' });
+  const response = await Promise.race([firstRequest, pending]);
+  fs.writeFileSync(path.join(bin, 'agy.exe'), '3.0.0');
+  requests[0].bytes += 40000;
+  response.end(payload.subarray(60000));
+  assert.equal((await pending).error, 'busy');
+  assert.deepEqual(fs.readdirSync(bin), ['agy.exe']);
+});
+
+for (const [observer, description] of [
+  ['A', 'an old empty-lock observer cannot remove a new claim and downgrade the winner'],
+  ['contender', 'two workers observing an absent lock cannot both publish a claim'],
+]) test(description, async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-reclaim-'));
+  const bin = path.join(dir, 'agy', 'bin');
+  const lock = path.join(bin, '.agy-download.lock');
+  const target = path.join(bin, 'agy.exe');
+  fs.mkdirSync(bin, { recursive: true });
+  if (observer === 'A') {
+    fs.mkdirSync(lock);
+    fs.utimesSync(lock, 0, 0);
+  }
+  fs.writeFileSync(target, '1.0.0');
+
+  const gates = new Map();
+  const events = [];
+  const server = http.createServer((req, res) => {
+    events.push(req.url);
+    if (req.url.endsWith('/3.0.0')) res.end('3.0.0');
+    else if (req.url.endsWith('/2.0.0')) gates.get('oldGet')(res);
+    else gates.get(req.url)(res);
+  });
+  const gate = name => new Promise(resolve => gates.set(name, resolve));
+  const reclaim = gate('/reclaim'), publish = gate('/publish'), oldGet = gate('oldGet');
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => {
+    server.close();
+    server.closeAllConnections();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  async function run(race, version) {
+    const origin = 'http://127.0.0.1:' + server.address().port;
+    const candidate = { version, url: release.url + '/' + version,
+      sha512: createHash('sha512').update(version).digest('hex') };
+    const { stdout } = await promisify(execFile)(process.execPath,
+      ['-e', worker, root, dir, origin, JSON.stringify({ race, release: candidate })], { timeout: 10000, windowsHide: true });
+    const { result } = JSON.parse(stdout);
+    events.push({ race, result, installed: fs.readFileSync(target, 'utf8') });
+    return result;
+  }
+
+  const a = run(observer, '2.0.0');
+  const stale = await Promise.race([reclaim, a]);
+  const b = run('B', '3.0.0');
+  const winner = await Promise.race([publish, b]);
+  stale.end();
+  // If A also enters the transfer, finish B first to expose the stale overwrite.
+  const late = await Promise.race([oldGet, a]);
+  winner.end();
+  const newer = await b;
+  late.end?.('2.0.0');
+  const older = await a;
+  t.diagnostic(JSON.stringify(events));
+  assert.equal(newer.state, 'installed');
+  assert.equal(older.error, 'busy');
+  assert.ok(!events.some(event => typeof event === 'string' && event.endsWith('/2.0.0')));
+  assert.equal(fs.readFileSync(target, 'utf8'), '3.0.0');
+  assert.deepEqual(fs.readdirSync(bin), ['agy.exe']);
 });

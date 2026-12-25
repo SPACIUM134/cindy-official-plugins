@@ -53,6 +53,14 @@ function plan(current) {
   return win ? ['download', 'probe', 'activate'] : ['download', 'extract', 'probe', 'activate'];
 }
 
+async function checkWindowsTarget(stage, current) {
+  const now = await installed();
+  if (now.path !== current.path || now.version !== current.version ||
+      now.customPathConfigured !== current.customPathConfigured) fail('busy');
+  const owner = await fs.lstat(stage).catch(() => fail('busy'));
+  if (!owner.isDirectory()) fail('busy');
+}
+
 async function install(release, current, report, signal) {
   if (!current.present && (current.customPathConfigured || readCustomAgyConfig().kind !== 'none')) {
     fail('custom-path');
@@ -65,12 +73,8 @@ async function install(release, current, report, signal) {
   await fs.mkdir(bin, { recursive: true });
   const stage = win ? await windowsStage(bin) : await fs.mkdtemp(path.join(bin, '.agy-install-'));
   try {
-    if (win) {
-      // A different worker may have activated a newer version during manifest lookup.
-      const now = await installed();
-      if (now.path !== current.path || now.version !== current.version ||
-          now.customPathConfigured !== current.customPathConfigured) fail('busy');
-    }
+    // A different worker may have activated a newer version during manifest lookup.
+    if (win) await checkWindowsTarget(stage, current);
     const file = path.join(stage, win ? 'agy.exe' : 'payload.tar.gz');
     report.step('download', win);
     const size = await download(release.url, [storage], file, 'sha512', release.sha512, maxPackageBytes, undefined,
@@ -92,6 +96,8 @@ async function install(release, current, report, signal) {
     });
     if ((stdout.trim() || stderr.trim()).replace(/^(?:agy\s+)?v?/i, '') !== release.version) fail('verify');
     report.note('probe', { version: release.version });
+    // The transfer can take minutes. Recheck ownership and the original version at activation.
+    if (win) await checkWindowsTarget(stage, current);
     if (signal.aborted) fail('cancelled');
     report.step('activate');
     await fs.rename(executable, target).catch(error => {
@@ -99,8 +105,11 @@ async function install(release, current, report, signal) {
       throw error;
     });
   } finally {
-    await fs.rm(stage, { recursive: true, force: true }).catch(() => {});
-    if (win) await fs.rmdir(path.dirname(stage)).catch(() => {});
+    // Release only our own stage. A missing marker must not trigger parent cleanup.
+    try {
+      await fs.rm(stage, { recursive: true });
+      if (win) await fs.rmdir(path.dirname(stage));
+    } catch { /* A missing stage or another owner's non-empty lock must be left alone. */ }
   }
 }
 
